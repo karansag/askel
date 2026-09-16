@@ -86,7 +86,7 @@ server:
 | Local server | `local` | (server's model) | direct HTTP to `localhost:8080`; no key |
 | Pi | `pi` | `z-ai/glm-5.2` | persistent process; `pi --list-models` |
 | Claude | `claude` | `sonnet` | persistent process; `haiku` is faster |
-| Codex | `codex` | `gpt-5.4` | `codex exec`, one-shot |
+| Codex | `codex` | `gpt-5.6-luna` | `codex exec`, one-shot |
 | OpenCode | `opencode` | `openrouter/z-ai/glm-5.2` | `opencode run`, one-shot |
 
 CLI presets need their command installed and on Emacs's `exec-path`

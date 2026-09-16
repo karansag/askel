@@ -84,7 +84,7 @@
     (codex
      :command "codex"
      :args ("exec" "--skip-git-repo-check" "-c" "model_reasoning_effort=low")
-     :model "gpt-5.4"              ; "gpt-5.4-mini" is smaller/faster
+     :model "gpt-5.6-luna"         ; fast/cheap tier; gpt-5.4 and gpt-5.4-mini are retired
      :model-flag "--model"
      ;; `codex exec' floods stdout with session logs; read the clean final
      ;; message from a file instead.  See `askel--output-file-flag'.

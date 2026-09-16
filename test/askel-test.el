@@ -46,7 +46,7 @@
     (should (equal (askel--command-list "PROMPT")
                    '("codex" "exec" "--skip-git-repo-check"
                      "-c" "model_reasoning_effort=low"
-                     "--model" "gpt-5.4" "PROMPT")))))
+                     "--model" "gpt-5.6-luna" "PROMPT")))))
 
 (ert-deftest askel-command-list-codex-output-file ()
   "Codex inserts its :output-file-flag when an output file is supplied."
@@ -54,7 +54,7 @@
     (should (equal (askel--command-list "PROMPT" "/tmp/out")
                    '("codex" "exec" "--skip-git-repo-check"
                      "-c" "model_reasoning_effort=low"
-                     "--model" "gpt-5.4"
+                     "--model" "gpt-5.6-luna"
                      "--output-last-message" "/tmp/out" "PROMPT")))
     ;; pi has no :output-file-flag, so the file is ignored.
     (let ((askel-agent 'pi))
