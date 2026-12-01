@@ -251,5 +251,67 @@
   (let ((askel-log-buffer nil))
     (should (null (askel--log "q" nil)))))
 
+;;; Region targeting ------------------------------------------------------
+
+(defmacro askel-test--with-buffer (lines &rest body)
+  "Run BODY in a temp buffer holding LINES, one per line."
+  (declare (indent 1))
+  `(with-temp-buffer
+     (insert (mapconcat #'identity ,lines "\n") "\n")
+     (transient-mark-mode 1)
+     ,@body))
+
+(defun askel-test--select-lines (from to)
+  "Select whole lines FROM..TO (1-based, inclusive) as an active region."
+  (goto-char (point-min)) (forward-line (1- from))
+  (push-mark (point) t t)
+  (forward-line (1+ (- to from))))
+
+(ert-deftest askel-context-describes-region-lines ()
+  "The context names the region's line range and shows its numbered text."
+  (askel-test--with-buffer '("a" "**b**" "**c**" "d")
+    (askel-test--select-lines 2 3)
+    (let ((ctx (askel--emacs-context)))
+      (should (string-match-p "SELECTED A REGION: lines 2-3" ctx))
+      (should (string-match-p "    2| \\*\\*b\\*\\*\n    3| \\*\\*c\\*\\*" ctx)))))
+
+(ert-deftest askel-context-without-region ()
+  (askel-test--with-buffer '("a" "b")
+    (deactivate-mark)
+    (should (string-match-p "No region is selected" (askel--emacs-context)))))
+
+(ert-deftest askel-context-excerpt-follows-point ()
+  "In a large buffer the excerpt is centered on point, not the buffer start."
+  (let ((askel-context-max-buffer-chars 200))
+    (askel-test--with-buffer (mapcar (lambda (i) (format "line-%03d" i))
+                                     (number-sequence 1 300))
+      (goto-char (point-min)) (forward-line 249)
+      (deactivate-mark)
+      (let ((ctx (askel--emacs-context)))
+        (should (string-match-p "  250| line-250" ctx))
+        (should-not (string-match-p "line-001" ctx))))))
+
+(ert-deftest askel-eval-in-target-edits-region-from-another-buffer ()
+  "Commands run in the request's buffer with the region markers bound,
+even when another buffer is current and the region is no longer active."
+  (askel-test--with-buffer '("**a**" "**b**" "**c**")
+    (askel-test--select-lines 2 3)
+    (let ((askel--target (askel--capture-target))
+          (source (current-buffer)))
+      (deactivate-mark)
+      (with-temp-buffer
+        (askel--eval-in-target
+         (askel--read-forms
+          "(replace-regexp-in-region \"\\\\*\\\\*\" \"\" askel-region-beginning askel-region-end)")))
+      (should (equal (with-current-buffer source (buffer-string))
+                     "**a**\nb\nc\n")))))
+
+(ert-deftest askel-read-forms-runs-every-form ()
+  (should (equal (askel--read-forms "(setq x 1) (setq y 2)")
+                 '(progn (setq x 1) (setq y 2)))))
+
+(ert-deftest askel-read-forms-unbalanced-is-user-error ()
+  (should-error (askel--read-forms "(progn (foo)") :type 'user-error))
+
 (provide 'askel-test)
 ;;; askel-test.el ends here

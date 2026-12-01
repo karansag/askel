@@ -30,8 +30,9 @@
 ;; OPENROUTER_API_KEY environment variable, or a key already stored by the pi
 ;; or opencode CLIs.  CLI presets need their command on `exec-path'.
 ;;
-;; Privacy: each askel sends a prefix of your `~/.emacs.el', the current buffer,
-;; and any active region to the agent as context.
+;; Privacy: each askel sends a prefix of your `~/.emacs.el', the text around
+;; point (or the whole buffer when it is small), and any selected region to
+;; the agent as context.
 
 ;;; Code:
 
@@ -204,6 +205,15 @@ Each `askel-now' response appends one entry here; view it with
 (defvar askel--last-command-language nil)
 (defvar askel--last-command-code nil)
 (defvar askel--last-command-description nil)
+(defvar askel--target nil
+  "Where the current request applies, captured before prompting.
+A plist with :buffer, :point (a marker), and, when a region was
+selected, :beg and :end (markers).  See `askel--capture-target'.")
+
+(defvar askel-region-beginning nil
+  "Start of the user's region (a marker) while an askel command runs, or nil.")
+(defvar askel-region-end nil
+  "End of the user's region (a marker) while an askel command runs, or nil.")
 
 (defvar askel-mode-map
   (let ((map (make-sparse-keymap)))
@@ -234,24 +244,113 @@ Each `askel-now' response appends one entry here; view it with
       (insert-file-contents file nil 0 max-chars)
       (buffer-string))))
 
-(defun askel--buffer-prefix ()
-  (let ((end (min (point-max) (+ (point-min) askel-context-max-buffer-chars))))
-    (buffer-substring-no-properties (point-min) end)))
+(defvar evil-visual-beginning)
+(defvar evil-visual-end)
+(declare-function evil-visual-state-p "evil-states")
+
+(defun askel--selection-bounds ()
+  "Return (BEG . END) of the user's selection in the current buffer, or nil.
+In evil visual state, use the visual range (whole lines in visual-line
+state) rather than the raw mark and point, which can sit mid-line."
+  (cond
+   ((and (fboundp 'evil-visual-state-p) (evil-visual-state-p)
+         (boundp 'evil-visual-beginning) evil-visual-beginning)
+    (cons (marker-position evil-visual-beginning)
+          (marker-position evil-visual-end)))
+   ((use-region-p)
+    (cons (region-beginning) (region-end)))))
+
+(defun askel--capture-target ()
+  "Return a target plist for the current buffer, point, and selection.
+Call this before reading the question: the minibuffer, an evil state
+change, or the command that runs later can all drop the selection."
+  (let ((bounds (askel--selection-bounds)))
+    (append (list :buffer (current-buffer) :point (point-marker))
+            (when bounds
+              (list :beg (copy-marker (car bounds))
+                    :end (copy-marker (cdr bounds) t))))))
+
+(defun askel--numbered-lines (beg end)
+  "Return the text from BEG to END with each line prefixed by its number."
+  (save-excursion
+    (goto-char beg)
+    (let ((line (line-number-at-pos))
+          (lines nil))
+      (while (< (point) end)
+        (push (format "%5d| %s" line
+                      (buffer-substring-no-properties
+                       (point) (min end (line-end-position))))
+              lines)
+        (setq line (1+ line))
+        (forward-line 1))
+      (mapconcat #'identity (nreverse lines) "\n"))))
+
+(defun askel--excerpt-bounds (center max-chars)
+  "Return (BEG . END), whole lines of about MAX-CHARS around CENTER."
+  (let* ((half (/ max-chars 2))
+         (beg (max (point-min) (- center half)))
+         (end (min (point-max) (+ beg max-chars)))
+         (beg (max (point-min) (- end max-chars))))
+    (save-excursion
+      (cons (progn (goto-char beg) (line-beginning-position))
+            (progn (goto-char end) (line-end-position))))))
+
+(defun askel--buffer-context (target)
+  "Describe TARGET's buffer, point, and region for the agent."
+  (with-current-buffer (plist-get target :buffer)
+    (let* ((pt (marker-position (plist-get target :point)))
+           (beg (and (plist-get target :beg) (marker-position (plist-get target :beg))))
+           (end (and (plist-get target :end) (marker-position (plist-get target :end))))
+           (whole (<= (buffer-size) askel-context-max-buffer-chars))
+           (excerpt (if whole
+                        (cons (point-min) (point-max))
+                      (askel--excerpt-bounds (or beg pt) askel-context-max-buffer-chars)))
+           (region-end-line (and end (save-excursion
+                                       (goto-char end)
+                                       ;; A region ending at column 0 does not
+                                       ;; include that line.
+                                       (when (and (bolp) (> end beg)) (backward-char))
+                                       (line-number-at-pos)))))
+      (concat
+       (format "- point: %d (line %d, column %d)\n" pt
+               (line-number-at-pos pt) (save-excursion (goto-char pt) (current-column)))
+       (format "- buffer lines: %d, characters: %d\n"
+               (line-number-at-pos (point-max)) (buffer-size))
+       (if beg
+           (format "\nThe user SELECTED A REGION: lines %d-%d (positions %d-%d, %d characters).
+It is available to your command as the markers `askel-region-beginning' and
+`askel-region-end'.  Requests that mention the region, selection, \"these
+lines\", or \"here\" refer to it.
+
+Region text (line numbers are not part of the text):
+```text
+%s
+```
+"
+                   (line-number-at-pos beg) region-end-line beg end (- end beg)
+                   (askel--numbered-lines
+                    beg (min end (+ beg askel-context-max-buffer-chars))))
+         "\nNo region is selected.\n")
+       (format "\n%s (line numbers are not part of the text):\n```text\n%s\n```\n"
+               (if whole "Whole buffer"
+                 (format "Buffer excerpt, lines %d-%d"
+                         (line-number-at-pos (car excerpt))
+                         (line-number-at-pos (cdr excerpt))))
+               (askel--numbered-lines (car excerpt) (cdr excerpt)))))))
 
 (defun askel--safe-symbol-value (symbol)
   (condition-case nil
       (prin1-to-string (symbol-value symbol))
     (error "<unavailable>")))
 
-(defun askel--emacs-context ()
-  (let* ((buf (current-buffer))
+(defun askel--emacs-context (&optional target)
+  "Return the live-Emacs context for a request about TARGET.
+TARGET defaults to the current buffer, point, and selection."
+  (let* ((target (or target (askel--capture-target)))
+         (buf (plist-get target :buffer))
          (config (askel--read-file-prefix askel-config-file
-                                          askel-context-max-config-chars))
-         (region (when (use-region-p)
-                   (buffer-substring-no-properties
-                    (region-beginning)
-                    (min (region-end)
-                         (+ (region-beginning) askel-context-max-buffer-chars))))))
+                                          askel-context-max-config-chars)))
+    (with-current-buffer buf
     (format
      "Running Emacs context:
 - emacs-version: %s
@@ -262,9 +361,7 @@ Each `askel-now' response appends one entry here; view it with
 - major-mode: %S
 - buffer-file-name: %S
 - default-directory: %S
-- point: %S
-- mark-active: %S
-- recent command: %S
+%s- recent command: %S
 
 Relevant live variables:
 - default face: %S
@@ -272,16 +369,6 @@ Relevant live variables:
 - browse-url-browser-function: %s
 - markdown-command: %s
 - counsel-rg-base-command: %s
-
-Current buffer prefix:
-```text
-%s
-```
-
-Active region prefix:
-```text
-%s
-```
 
 Emacs config file `%s` prefix:
 ```elisp
@@ -295,18 +382,15 @@ Emacs config file `%s` prefix:
      major-mode
      buffer-file-name
      default-directory
-     (point)
-     (use-region-p)
+     (askel--buffer-context target)
      last-command
      (face-all-attributes 'default nil)
      (face-all-attributes 'mode-line nil)
      (askel--safe-symbol-value 'browse-url-browser-function)
      (askel--safe-symbol-value 'markdown-command)
      (askel--safe-symbol-value 'counsel-rg-base-command)
-     (askel--buffer-prefix)
-     (or region "")
      askel-config-file
-     (or config ""))))
+     (or config "")))))
 
 (defun askel--system-instructions ()
   "Return instructions for the external agent."
@@ -325,6 +409,22 @@ The JSON shape is:
 }
 
 Prefer Emacs Lisp commands for Emacs changes. Do not edit files directly.
+
+Editing text:
+- Your Emacs Lisp command is evaluated with the user's buffer current, even if
+  the user is looking at another window by then.  It must make the change
+  itself: do not return code that only computes new text.
+- When a region is selected, the variables `askel-region-beginning' and
+  `askel-region-end' hold markers for it.  Use them, not (region-beginning)
+  or (mark): the region may be inactive when the command runs.  Restrict the
+  edit to that range, e.g.
+  (replace-regexp-in-region \"\\\\*\\\\*\" \"\" askel-region-beginning askel-region-end)
+- Line numbers in the context are for reference; they are not in the text.
+- Wrap multi-step edits in (save-excursion ...).  Prefer replace-regexp-in-region,
+  replace-string-in-region, and other non-interactive functions over commands
+  that prompt or print.
+- Earlier conversation turns may refer to a different buffer or region; use only
+  the current context below.
 If persistent config edits are needed, return an Emacs Lisp command that opens
 or modifies the user's Emacs config deliberately. If you need live Emacs state
 not present in the prompt, you may suggest a read-only emacsclient --eval shell
@@ -341,7 +441,7 @@ command, but do not execute destructive operations.")
        "\n\n")
     ""))
 
-(defun askel--build-prompt (question)
+(defun askel--build-prompt (question &optional target)
   (format "%s
 
 Conversation so far:
@@ -353,7 +453,7 @@ User request:
 %s"
           (askel--system-instructions)
           (askel--history-context)
-          (askel--emacs-context)
+          (askel--emacs-context target)
           question))
 
 (defun askel--preset ()
@@ -858,11 +958,18 @@ Protocols without an in-band reset get a process restart instead."
                            (when out-file (ignore-errors (delete-file out-file))))))))))
 
 ;;;###autoload
-(defun askel-now (question)
-  "Ask QUESTION and display an executable response from the configured agent."
-  (interactive (list (read-string "Askel: ")))
-  (setq askel--last-prompt question)
-  (let ((prompt (askel--build-prompt question))
+(defun askel-now (question &optional target)
+  "Ask QUESTION and display an executable response from the configured agent.
+TARGET is the buffer, point, and selection the request is about, as
+returned by `askel--capture-target'; interactively it is captured before
+the question is read, so the selection survives the minibuffer."
+  (interactive
+   (let ((target (askel--capture-target)))
+     (list (read-string (if (plist-get target :beg) "Askel (region): " "Askel: "))
+           target)))
+  (setq askel--last-prompt question
+        askel--target (or target (askel--capture-target)))
+  (let ((prompt (askel--build-prompt question askel--target))
         (label (askel--agent-label))
         (start (float-time)))
     (askel--abort-pending)
@@ -904,7 +1011,7 @@ Blank input restores the preset default."
 (defun askel-reply (question)
   "Ask a follow-up QUESTION about the previous askel response."
   (interactive (list (read-string "Reply: ")))
-  (askel-now question))
+  (askel-now question (askel--live-target)))
 
 ;;;###autoload
 (defun askel-retry ()
@@ -912,7 +1019,7 @@ Blank input restores the preset default."
   (interactive)
   (unless askel--last-prompt
     (user-error "No previous request"))
-  (askel-now askel--last-prompt))
+  (askel-now askel--last-prompt (askel--live-target)))
 
 ;;;###autoload
 (defun askel-show-last-response ()
@@ -959,16 +1066,53 @@ Blank input restores the preset default."
          (read-string "Command: ")))
   (pcase (downcase language)
     ("elisp"
-     (let ((form (read code)))
+     (let ((form (askel--read-forms code)))
        (when (or confirmed
                  (yes-or-no-p (format "Evaluate Emacs Lisp? %S " form)))
-         (message "askel: %S" (eval form t)))))
+         (message "askel: %s"
+                  (truncate-string-to-width
+                   (format "%S" (askel--eval-in-target form)) 200 nil nil "…")))))
     ("shell"
      (when (or confirmed
                (yes-or-no-p (format "Run shell command? %s " code)))
        (async-shell-command code "*askel-shell*")))
     (_
      (user-error "Unknown askel command language: %s" language))))
+
+(defun askel--read-forms (code)
+  "Read every Lisp form in CODE and return them wrapped in `progn'.
+Signal a `user-error' when CODE is not valid Lisp, e.g. has unbalanced
+parentheses."
+  (let ((pos 0) (forms nil))
+    (condition-case err
+        (while (string-match-p "[^[:space:]\n]" code pos)
+          (let ((read (read-from-string code pos)))
+            (push (car read) forms)
+            (setq pos (cdr read))))
+      ((end-of-file invalid-read-syntax)
+       (user-error "Askel: the agent returned invalid Lisp (%s); press g in *askel* or run `askel-retry'"
+                   (error-message-string err))))
+    (cons 'progn (nreverse forms))))
+
+(defun askel--live-target ()
+  "Return `askel--target' if its buffer is still live, else nil."
+  (and askel--target (buffer-live-p (plist-get askel--target :buffer))
+       askel--target))
+
+(defun askel--eval-in-target (form)
+  "Evaluate FORM in the buffer of the last request, as one undo step.
+Bind `askel-region-beginning' and `askel-region-end' to that request's
+region markers, and leave point where it was unless FORM moves it."
+  (let* ((target (askel--live-target))
+         (buf (if target (plist-get target :buffer) (current-buffer)))
+         (askel-region-beginning (and target (plist-get target :beg)))
+         (askel-region-end (and target (plist-get target :end))))
+    (with-current-buffer buf
+      (let ((window (get-buffer-window buf)))
+        (if window
+            (with-selected-window window
+              (with-undo-amalgamate (eval form t)))
+          (with-undo-amalgamate (eval form t)))))))
 
 (provide 'askel)
 ;;; askel.el ends here

@@ -143,6 +143,17 @@ reply is presented depends on `askel-display-mode`:
   | `b` | `askel-show-last-response` | redisplay the last response |
   | `q` | `quit-window` | close the buffer |
 
+### Editing a region
+
+Select text (a normal region or an evil visual selection), then ask, e.g.
+"remove the \*\* on each line" or "sort these lines". The prompt reads
+`Askel (region):` when askel sees the selection. askel captures the selection
+before it asks the question, sends its line range and line-numbered text to the
+agent, and runs the returned command in that buffer with
+`askel-region-beginning` and `askel-region-end` bound to markers for it. The
+region does not need to stay active, and the command still edits the right
+buffer if you run it from `*askel*`. One undo reverts the whole edit.
+
 Other commands:
 
 - `M-x askel-reply` — ask a follow-up about the previous response.
@@ -221,8 +232,8 @@ shown and confirmed before it executes — read it before you accept.
 
 ## Privacy
 
-Each query sends a prefix of your `~/.emacs.el`, the current buffer, and any
-active region as context. With the default `openrouter` preset this goes to
+Each query sends a prefix of your `~/.emacs.el`, the text around point (or the
+whole buffer when it is small), and any selected region as context. With the default `openrouter` preset this goes to
 OpenRouter's API; with a CLI preset, to that CLI's upstream provider; with the
 `local` preset it never leaves your machine. Lower or zero out
 `askel-context-max-config-chars` / `askel-context-max-buffer-chars` to bound
