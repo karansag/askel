@@ -313,5 +313,15 @@ even when another buffer is current and the region is no longer active."
 (ert-deftest askel-read-forms-unbalanced-is-user-error ()
   (should-error (askel--read-forms "(progn (foo)") :type 'user-error))
 
+;; Regression: luna/sonnet return (let ((sort-fold-case t)) (sort-lines ...)).
+(ert-deftest askel-eval-in-target-binds-autoloaded-library-vars ()
+  "A `let' of a not-yet-loaded library's variable works dynamically."
+  (askel-test--with-buffer '("b" "A" "c")
+    (let ((askel--target (list :buffer (current-buffer) :point (point-marker))))
+      (askel--eval-in-target
+       (askel--read-forms
+        "(let ((sort-fold-case t)) (sort-lines nil (point-min) (point-max)))"))
+      (should (equal (buffer-string) "A\nb\nc\n")))))
+
 (provide 'askel-test)
 ;;; askel-test.el ends here

@@ -1094,6 +1094,23 @@ parentheses."
                    (error-message-string err))))
     (cons 'progn (nreverse forms))))
 
+(defun askel--load-autoloads (form)
+  "Load the libraries of autoloaded functions that FORM mentions.
+Evaluating FORM lexically before such a library loads breaks any `let'
+of the library's variables: e.g. (let ((sort-fold-case t)) (sort-lines
+...)) binds `sort-fold-case' lexically, then loading sort.el signals
+\"Defining as dynamic an already lexical var\"."
+  (let ((seen nil)
+        (stack (list form)))
+    (while stack
+      (let ((x (pop stack)))
+        (cond
+         ((consp x) (push (car x) stack) (push (cdr x) stack))
+         ((and (symbolp x) (not (memq x seen)) (fboundp x)
+               (autoloadp (symbol-function x)))
+          (push x seen)
+          (autoload-do-load (symbol-function x) x)))))))
+
 (defun askel--live-target ()
   "Return `askel--target' if its buffer is still live, else nil."
   (and askel--target (buffer-live-p (plist-get askel--target :buffer))
@@ -1107,6 +1124,7 @@ region markers, and leave point where it was unless FORM moves it."
          (buf (if target (plist-get target :buffer) (current-buffer)))
          (askel-region-beginning (and target (plist-get target :beg)))
          (askel-region-end (and target (plist-get target :end))))
+    (askel--load-autoloads form)
     (with-current-buffer buf
       (let ((window (get-buffer-window buf)))
         (if window
